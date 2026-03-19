@@ -467,29 +467,24 @@ def _merge_multimodal_embeddings(
     mm_embeds_flat = _flatten_embeddings(multimodal_embeddings)
     input_dtype = inputs_embeds.dtype
 
-    try:
-        # For debugging
-        # inputs_embeds[is_multimodal] = mm_embeds_flat.to(dtype=input_dtype)
+    num_actual_tokens = len(mm_embeds_flat)
+    num_expected_tokens = is_multimodal.sum().item()
 
-        # NOTE: This can avoid D2H sync (#22105), but fails to
-        # raise an error if is_multimodal.sum() < len(mm_embeds_flat)
-        inputs_embeds.masked_scatter_(
-            is_multimodal.unsqueeze(-1), mm_embeds_flat.to(dtype=input_dtype)
+    # Previously used masked_scatter_ directly to avoid D2H sync, but
+    # try/except cannot catch errors from async backends (e.g. Ascend NPU),
+    # and masked_scatter_ silently succeeds when
+    # is_multimodal.sum() < len(mm_embeds_flat) (see #22105).
+    # We now do an explicit pre-check at the cost of one D2H sync.
+    if num_actual_tokens != num_expected_tokens:
+        expr = _embedding_count_expression(multimodal_embeddings)
+        raise ValueError(
+            f"Attempted to assign {expr} = {num_actual_tokens} "
+            f"multimodal tokens to {num_expected_tokens} placeholders"
         )
-    except RuntimeError as e:
-        num_actual_tokens = len(mm_embeds_flat)
-        num_expected_tokens = is_multimodal.sum().item()
 
-        if num_actual_tokens != num_expected_tokens:
-            expr = _embedding_count_expression(multimodal_embeddings)
-
-            raise ValueError(
-                f"Attempted to assign {expr} = {num_actual_tokens} "
-                f"multimodal tokens to {num_expected_tokens} placeholders"
-            ) from e
-
-        raise ValueError("Error during masked scatter operation") from e
-
+    inputs_embeds.masked_scatter_(
+        is_multimodal.unsqueeze(-1), mm_embeds_flat.to(dtype=input_dtype)
+    )
     return inputs_embeds
 
 
